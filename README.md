@@ -82,6 +82,7 @@ These settings are unnecessary at 96MB and do not increase firmware-allocated me
 ### Other settings
 
 - On a Tiger Lake machine with no internal eDP panel connected, add `-wex-no-edp` to skip polling the absent panel during startup. Use this only when the internal panel is physically absent or disconnected. External DP/HDMI outputs remain available.
+- On a Tiger Lake mini PC with a fixed DisplayPort-to-HDMI converter on DDI5, try `-wex-tgl-clean-dsc` if HDMI loses signal at startup and reconnecting the cable restores it. This requires explicit legacy DDI5 wiring. It clears leftover Display Stream Compression (DSC) decompression before an uncompressed link starts. Remove the argument to revert.
 - On a Tiger Lake laptop whose internal eDP panel goes dark as macOS takes over from the boot screen, try `-wex-tgl-edp-keep`. It can keep the working firmware display mode at startup, including its lower color depth. Remove the argument to let macOS select the depth normally.
 - Add `SSDT-PNLF` for internal-display brightness control.
 - GPU selection is automatic; a `device-id` override is normally unnecessary.

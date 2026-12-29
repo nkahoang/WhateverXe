@@ -846,3 +846,21 @@ boundary. The existing Display13 PWM branch also makes no AUX calls and preserve
 the modeled sink. `profile_admission` and `framebuffer_common[_native]` separately
 protect Display12 backend selection and installation dispatch; their combination
 is not a full kernel startup replay.
+
+### Tiger Lake DSC handoff
+
+`tgl_dsc_handoff` compiles the production training wrapper, route selector,
+register observer and fast-write registration block. The fixture models
+boot options, earlier route results, the native controller and its memory
+map, AUX transfers and the final training operation. The handoff sequence
+comes from a fixed four-lane DDI5 single-stream link on transcoder A.
+Firmware used FEC and left DPCD 0x160 at 01 before plain link training.
+
+The opt-in path checks for a stopped source, revalidates the port and
+each AUX register, checks sink capabilities, clears an inherited DSC
+decompression bit and verifies readback. See Linux v6.12 i915
+`intel_dp_sink_disable_decompression` for the sink operation.
+Tests cover partial registration, stale or conflicting source events,
+in-flight writes, owner and map changes, passthrough, failed transfers,
+retry and native return propagation. The native modeset owns serialization.
+Physical display and actual kernel scheduling require hardware validation.

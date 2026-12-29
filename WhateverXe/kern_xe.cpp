@@ -15,6 +15,7 @@
 #include "kern_dsi_native_backing.hpp"
 #include "kern_dsi_native_mode.hpp"
 #include "kern_xe.hpp"
+#include "kern_tgl_dsc_handoff.hpp"
 #include "kern_framebuffer_donor.hpp"
 #include "kern_xelp_os.hpp"
 #include "kern_xelp_call_target.hpp"
@@ -3274,6 +3275,19 @@ uint32_t tglConnectionCaller(void *caller) {
 constexpr uint32_t tglProgramCapacity = 512;
 struct TGLProgramRecord { uint64_t q[8]; };
 IOSimpleLock *tglProgramLock;
+// Only enabled by the DDI5 experiment. The program lock serializes this
+// small software record, never the underlying MMIO or AUX transactions.
+static TGLDSC::Handoff tglDSCSource;
+static uint32_t tglDSCObserving {};
+static void tglObserveDSC(void *access,unsigned long reg,uint32_t value,bool write,bool done) {
+    if(!__atomic_load_n(&tglDSCObserving,__ATOMIC_ACQUIRE) || !TGLDSC::Handoff::relevant(reg))return;
+    uint64_t ticks,ns;clock_get_uptime(&ticks);absolutetime_to_nanoseconds(ticks,&ns);
+    const auto irq=IOSimpleLockLockDisableInterrupt(tglProgramLock);
+    tglDSCSource.observe(reinterpret_cast<uintptr_t>(access),reinterpret_cast<uintptr_t>(current_thread()),
+                         reg,value,write,done,ns);
+    IOSimpleLockUnlockEnableInterrupt(tglProgramLock,irq);
+}
+
 // Keep the same binary, allocations and native hooks for observer A/B trials.
 // Disabled means no timestamp/copy/IRQ lock on writes; not an r64-equivalent ABI
 // or a claim that the remaining wrapper/observers are timing-neutral.
@@ -14204,6 +14218,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
     patcher.clearError();
    }
 
+			bool dscReadRouted=false, dscWriteRouted=false;
 			tglConnectionImage = address;
 			tglConnectionImageSize = size;
 			tglConnectionLock = IOSimpleLockAlloc();
@@ -14312,6 +14327,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				KernelPatcher::RouteRequest readObserve(
 					"__ZN31AppleIntelRegisterAccessManager14ReadRegister32Em", wrapTGLRegisterRead, orgTGLRegisterRead);
 				const bool readRouted = patcher.routeMultiple(index, &readObserve, 1, address, size);
+				dscReadRouted=readRouted;
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRouteGMBusStatus", readRouted);
 				patcher.clearError();
 				KernelPatcher::RouteRequest observe(
@@ -14505,6 +14521,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				if (ready && !orgTGLRegisterRead) {
 					KernelPatcher::RouteRequest read("__ZN31AppleIntelRegisterAccessManager14ReadRegister32Em", wrapTGLRegisterRead, orgTGLRegisterRead);
 					ready = patcher.routeMultiple(index, &read, 1, address, size);
+					dscReadRouted=ready;
 					patcher.clearError();
 				}
 				if (ready) tglPG1FuseReadCaller = fn + 0x2C7;
@@ -14550,6 +14567,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 					{"__ZN31AppleIntelRegisterAccessManager15WriteRegister32Emj", wrapTGLRegisterWrite, orgTGLRegisterWrite}
 				};
 				const bool routed = patcher.routeMultiple(index, routes, arrsize(routes), address, size);
+				dscWriteRouted=routed;
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRouteGammaWrites", routed);
 				patcher.clearError();
 			}
@@ -14576,6 +14594,11 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				KernelPatcher::RouteRequest route("__ZN31AppleIntelRegisterAccessManager19FastWriteRegister32Emj", wrapTGLFastRegisterWrite, orgTGLFastRegisterWrite);
 				const bool routed = tglStreamLock && patcher.routeMultiple(index, &route, 1, address, size);
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRouteStreamAck", routed);
+				// A partial set of register hooks cannot establish link shutdown.
+				if(routed && orgTGLFastRegisterWrite && tglProgramLock && dscReadRouted && orgTGLRegisterRead &&
+				   dscWriteRouted && orgTGLRegisterWrite && xeProfile.family==XELP::Family::TigerLake &&
+				   checkKernelArgument("-wex-tgl-clean-dsc"))
+					__atomic_store_n(&tglDSCObserving,1,__ATOMIC_RELEASE);
 				patcher.clearError();
 			}
 			{
@@ -19183,6 +19206,7 @@ uint32_t XE::wrapTGLRegisterRead(void *access, unsigned long reg) {
  if(trace)tglTransitionRecord(35,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),0);
 	auto value = FunctionCast(wrapTGLRegisterRead, callbackXE->orgTGLRegisterRead)(access, reg);
  if(trace)tglTransitionRecord(35,true,access,reg,tglConnectionCaller(__builtin_return_address(0)),value);
+ tglObserveDSC(access,reg,value,false,true);
 	const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
 	auto s = callbackXE;
 	// Only the qualified donor post-ACK fuse reads receive this bounded poll.
@@ -20685,9 +20709,56 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 	auto caller = __builtin_return_address(0);
 	tglObservePath(port, nullptr, 0, false, 0, request != nullptr, caller);
 	const auto token = tglTrainingScopes.enter(reinterpret_cast<uintptr_t>(current_thread()));
+	TGLDSC::Report dsc;
+	auto self=callbackXE;
+	if(port && self->tglActive && !self->display13FramebufferRequested &&
+	   self->xeProfile.family==XELP::Family::TigerLake && self->tglTrainingRateReady &&
+	   self->orgTGLReadAUX && self->orgTGLWriteAUX &&
+	   __atomic_load_n(&tglDSCObserving,__ATOMIC_ACQUIRE)) {
+		using Display13FBMemory::field;
+		auto controller=self->tglObservationController;
+		auto access=field<void *>(port,0x578);
+		auto cfg=field<const uint32_t *>(port,0x548);
+		auto map=controller ? OSDynamicCast(IOMemoryMap,field<OSObject *>(controller,0xC70)) : nullptr;
+		auto bound=[&] {
+			if(!map || controller!=self->tglObservationController ||
+			   field<OSObject *>(controller,0xC70)!=map || !access || field<void *>(port,0x578)!=access ||
+			   !cfg || field<const uint32_t *>(port,0x548)!=cfg || cfg[0]!=5 ||
+			   !self->tglTCWiringExplicit || !self->tglTCWiring.valid || !(self->tglTCWiring.legacy&0x20) ||
+			   field<uint8_t>(port,0x115)!=1 || field<uint8_t>(port,0x11c) || field<uint32_t>(port,0x550)!=4 ||
+			   framebufferLinkRequirements(port,4).preparation(false)!=XELP::LinkRequirements::Preparation::NativeTC12)
+				return false;
+			auto binding=TGLTCNativeBinding::bind(self->tglTCNativeFunctions,controller,port,5,
+				map->getVirtualAddress(),map->getLength());
+			if(!binding.ready() || binding.manager!=access)return false;
+			// The donor's AUX bank is separate from its DDI buffer offset.
+			for(unsigned n=0;n<6;n++)
+				if(field<uint32_t>(port,0x594+4*n)!=0x64510+4*n)return false;
+			return true;
+		};
+		auto retired=[&] {
+			uint64_t ticks,ns;clock_get_uptime(&ticks);absolutetime_to_nanoseconds(ticks,&ns);
+			const auto irq=IOSimpleLockLockDisableInterrupt(tglProgramLock);
+			const bool ok=tglDSCSource.retired(reinterpret_cast<uintptr_t>(access),
+				reinterpret_cast<uintptr_t>(current_thread()),ns);
+			IOSimpleLockUnlockEnableInterrupt(tglProgramLock,irq);
+			return ok;
+		};
+		if(cfg && cfg[0]==5 && !__atomic_exchange_n(&self->tglDSCChecked,1,__ATOMIC_ACQ_REL)) {
+			dsc.step=TGLDSC::Source;
+			if(retired())dsc=TGLDSC::clean([&]{return bound() && retired();},
+				[&](uint32_t a,uint8_t *v,uint32_t n){return wrapTGLReadAUX(port,a,v,n);},
+				[&](uint32_t a,uint8_t v){return wrapTGLWriteAUX(port,a,&v,1);});
+			__atomic_store_n(&tglDSCObserving,0,__ATOMIC_RELEASE);
+		}
+	}
 	const auto r = trainTGLPanel(port, request);
 	tglTrainingScopes.leave(token);
  tglAUXRecord(port,10,true,r,0,0);
+	if(dsc.step) {
+		dsc.training=r;
+		IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLBootDSC",&dsc,sizeof(dsc));
+	}
 	SYSLOG("igfx", "TGL330 port-training return result=%x", r);
 	static uint32_t count {};
 	IORegistryEntry::getRegistryRoot()->setProperty("TGLQuietTrainingCalls",
@@ -21488,7 +21559,9 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 		reinterpret_cast<uintptr_t>(__builtin_return_address(0))) : nullptr;
  const bool trace=tglTransitionRegister(reg);
  if(trace)tglTransitionRecord(36,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),value);
+	tglObserveDSC(access,reg,value,true,false);
 	FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite)(access, reg, value);
+	tglObserveDSC(access,reg,value,true,true);
  // Sample PWM only at a native duty write while its caller owns power.
  // IORegistry reads consume this receipt; they never touch live MMIO.
  if(callbackXE->tglActive && reg==0xC8258 && callbackXE->orgTGLRegisterRead) {
@@ -21538,7 +21611,9 @@ void XE::wrapTGLFastRegisterWrite(void *access, unsigned long reg, uint32_t valu
 	tglStreamAck(access, reg, value, 1, __builtin_return_address(0));
 	auto irq=reg==0x190010 ? tglFBIRQBegin(0,callbackXE->tglObservationController,value,
 		reinterpret_cast<uintptr_t>(__builtin_return_address(0))) : nullptr;
+	tglObserveDSC(access,reg,value,true,false);
 	FunctionCast(wrapTGLFastRegisterWrite, callbackXE->orgTGLFastRegisterWrite)(access, reg, value);
+	tglObserveDSC(access,reg,value,true,true);
 	tglFBIRQEnd(irq,0);
 }
 

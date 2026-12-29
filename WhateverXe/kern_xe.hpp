@@ -621,6 +621,7 @@ private:
 	mach_vm_address_t tglPGFuseWaitFunction {};
 	mach_vm_address_t tglComboPLLFractionCaller {};
 	bool tglSinkFramingReady {};
+	uint32_t tglDSCChecked {};
 	bool tglComboAUXGateReady {};
 	mach_vm_address_t tglPortByIndex {};
 	mach_vm_address_t orgTGLCheckLinkStatus {};
